@@ -8,4 +8,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: ping tibyan
-        run: curl -fsS --max-time 60 https://tibyan.onrender.com/health || true
+        run: curl -fsS --max-time 60 https://tibyan-cfob.onrender.com/health || true
