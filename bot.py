@@ -39,6 +39,15 @@ BUSY = "استلمت التسجيل. هجهزه وأبعتلك المذكرة ه
 TOO_LONG = "التسجيل أطول من 90 دقيقة. قسّمه جزئين وابعتهم واحد ورا التاني."
 FAILED = "حصلت مشكلة وأنا بجهز المحاضرة دي. جرّب تبعت التسجيل تاني، ولو اتكررت قوللي."
 
+HELP = (
+    "إزاي تستخدم تبيان:\n"
+    "1. ابعت تسجيل المحاضرة هنا (voice note، أو ملف صوت، أو فيديو صغير).\n"
+    "2. استنى شوية — المذكرة بتاخد من دقيقة لعشر دقايق حسب طول المحاضرة.\n"
+    "3. هيوصلك الملخص والأسئلة في رسايل، وفي الآخر ملف تقدر تحفظه.\n\n"
+    "أطول محاضرة أقدر أستقبلها 90 دقيقة، ولحد 20 ميجا للملف."
+)
+NEW = "تمام. ابعت المحاضرة الجديدة (voice note أو ملف صوت) وأنا أجهزها."
+
 jobs = queue.Queue()
 
 
@@ -160,6 +169,13 @@ def main():
             chat_id = (msg.get("chat") or {}).get("id")
             user_id = (msg.get("from") or {}).get("id")
             if not chat_id:
+                continue
+            text = (msg.get("text") or "").strip()
+            if text.startswith("/help"):
+                send_text(chat_id, HELP)
+                continue
+            if text.startswith("/new"):
+                send_text(chat_id, NEW)
                 continue
             media = msg.get("voice") or msg.get("audio") or msg.get("video") or msg.get("video_note")
             if not media and msg.get("document") and str(msg["document"].get("mime_type", "")).startswith(("audio/", "video/")):
