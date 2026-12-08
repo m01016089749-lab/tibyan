@@ -12,6 +12,7 @@ Run:
 One worker, one queue on purpose: a single Groq free account has one rate limit, so two
 lectures at once would just fight each other. The queue is the honest version of "busy".
 """
+import hashlib
 import json
 import os
 import queue
@@ -104,6 +105,8 @@ def worker():
     while True:
         chat_id, user_id, path, title = jobs.get()
         out = os.path.join(WORK, f"job_{user_id}_{int(time.time())}")
+        stop = threading.Event()
+        threading.Thread(target=heartbeat, args=(stop,), daemon=True).start()
         try:
             env = dict(os.environ)
             proc = subprocess.run([sys.executable, os.path.join(HERE, "lecture2notes.py"), path,
@@ -124,36 +127,120 @@ def worker():
             print(f"job failed: {exc}", flush=True)
             send_text(chat_id, FAILED)
         finally:
+            stop.set()
             jobs.task_done()
 
 
-def serve_health():
-    """Hosts that check a port need one to answer on. This is also the URL a keep-alive ping hits."""
+def webhook_secret():
+    return hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
+
+
+def serve_http():
+    """One port answers health checks and, when a webhook is configured, Telegram's POSTs.
+
+    A free host sleeps without inbound traffic, so a webhook is what wakes it: Telegram's own
+    delivery is the traffic. A keep-alive ping is the fallback while polling.
+    """
     port = int(os.environ.get("PORT", "8080"))
+    path = "/tg/" + webhook_secret()
 
     class H(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = b"tibyan ok"
+        def _ok(self, body=b"tibyan ok"):
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            self._ok()
+
+        def do_POST(self):
+            if self.path != path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                data = {}
+            self._ok()
+            # Answer Telegram at once; the download and the queue happen off the request thread.
+            threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+
         def log_message(self, *a):
             pass
 
-    socketserver.TCPServer.allow_reuse_address = True
-    httpd = socketserver.TCPServer(("0.0.0.0", port), H)
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), H)
     httpd.serve_forever()
+
+
+def heartbeat(stop_event):
+    """While a job runs, touch our own public URL so a free host does not idle us out mid-lecture."""
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    if not base:
+        return
+    while not stop_event.wait(240):
+        try:
+            requests.get(base + "/health", timeout=30)
+        except Exception:
+            pass
+
+
+def handle_update(u):
+    msg = u.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    user_id = (msg.get("from") or {}).get("id")
+    if not chat_id:
+        return
+    text = (msg.get("text") or "").strip()
+    if text.startswith("/help"):
+        send_text(chat_id, HELP)
+        return
+    if text.startswith("/new"):
+        send_text(chat_id, NEW)
+        return
+    media = msg.get("voice") or msg.get("audio") or msg.get("video") or msg.get("video_note")
+    if not media and msg.get("document") and str(msg["document"].get("mime_type", "")).startswith(("audio/", "video/")):
+        media = msg["document"]
+    if not media:
+        send_text(chat_id, HELLO)
+        return
+    if not daily_guard(user_id):
+        send_text(chat_id, "وصلت الحد اليومي المسموح على الحساب المجاني. جرّب تاني بكرة.")
+        return
+    send_text(chat_id, BUSY)
+    dest = os.path.join(WORK, f"in_{user_id}_{int(time.time())}{os.path.splitext(media.get('file_name') or '.oga')[1]}")
+    try:
+        grab_file(media["file_id"], dest)
+    except Exception as exc:
+        print(f"download failed: {exc}", flush=True)
+        send_text(chat_id, FAILED)
+        return
+    if not duration_ok(dest):
+        send_text(chat_id, TOO_LONG)
+        return
+    title = (msg.get("caption") or "").strip() or "مذكرة تبيان"
+    jobs.put((chat_id, user_id, dest, title))
 
 
 def main():
     if not TOKEN:
         sys.exit("TELEGRAM_BOT_TOKEN is not set")
     os.makedirs(WORK, exist_ok=True)
-    threading.Thread(target=serve_health, daemon=True).start()
+    threading.Thread(target=serve_http, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
+
+    public = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("TIBYAN_PUBLIC_URL") or "").rstrip("/")
+    if public:
+        url = f"{public}/tg/{webhook_secret()}"
+        r = tg("setWebhook", url=url, allowed_updates=json.dumps(["message"]),
+               drop_pending_updates=False)
+        print(f"تبيان bot: webhook {url} -> {r.get('ok')} {r.get('description', '')}", flush=True)
+        while True:
+            time.sleep(3600)
+
     print("تبيان bot: polling", flush=True)
     offset = 0
     while True:
@@ -165,40 +252,7 @@ def main():
             continue
         for u in upd:
             offset = u["update_id"] + 1
-            msg = u.get("message") or {}
-            chat_id = (msg.get("chat") or {}).get("id")
-            user_id = (msg.get("from") or {}).get("id")
-            if not chat_id:
-                continue
-            text = (msg.get("text") or "").strip()
-            if text.startswith("/help"):
-                send_text(chat_id, HELP)
-                continue
-            if text.startswith("/new"):
-                send_text(chat_id, NEW)
-                continue
-            media = msg.get("voice") or msg.get("audio") or msg.get("video") or msg.get("video_note")
-            if not media and msg.get("document") and str(msg["document"].get("mime_type", "")).startswith(("audio/", "video/")):
-                media = msg["document"]
-            if not media:
-                send_text(chat_id, HELLO)
-                continue
-            if not daily_guard(user_id):
-                send_text(chat_id, "وصلت الحد اليومي المسموح على الحساب المجاني. جرّب تاني بكرة.")
-                continue
-            send_text(chat_id, BUSY)
-            dest = os.path.join(WORK, f"in_{user_id}_{int(time.time())}{os.path.splitext(media.get('file_name') or '.oga')[1]}")
-            try:
-                grab_file(media["file_id"], dest)
-            except Exception as exc:
-                print(f"download failed: {exc}", flush=True)
-                send_text(chat_id, FAILED)
-                continue
-            if not duration_ok(dest):
-                send_text(chat_id, TOO_LONG)
-                continue
-            title = (msg.get("caption") or "").strip() or "مذكرة تبيان"
-            jobs.put((chat_id, user_id, dest, title))
+            handle_update(u)
 
 
 if __name__ == "__main__":
